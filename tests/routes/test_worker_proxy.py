@@ -2778,7 +2778,7 @@ async def test_worker_proxy_during_watch_reconnect(tmp_path):
                 assert dispatched == ["40008", "41007"]
             finally:
                 task.cancel()
-                await task
+                await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
