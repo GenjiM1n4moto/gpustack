@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from aiohttp import ClientSession, web
 from fastapi import FastAPI, Request
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Response
 from starlette.middleware import Middleware
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -2664,3 +2664,224 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         }
     else:
         assert response.json()["code"] == 404
+
+
+def _running_replica(i, port):
+    from gpustack.schemas.models import ModelInstanceStateEnum, SourceEnum
+    from tests.utils.model import new_model_instance
+
+    replica = new_model_instance(
+        i, f"replica-{i}", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+    )
+    replica.source, replica.local_path = SourceEnum.LOCAL_PATH, "/model"
+    replica.port, replica.ports = port, [port]
+    return replica
+
+
+def _build_replica_proxy(tmp_path, instances):
+    from gpustack.worker.serve_manager import ServeManager
+
+    manager = ServeManager(
+        lambda: 1,
+        lambda: SimpleNamespace(model_instances=instances),
+        SimpleNamespace(log_dir=str(tmp_path)),
+    )
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = (
+        manager.get_instance_endpoint_by_model_instance_id
+    )
+    dispatched = []
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        dispatched.append(request.state.x_target_port)
+        return await request.json()
+
+    return app, manager, dispatched
+
+
+@pytest.fixture
+def replica_proxy(tmp_path):
+    from gpustack.client.model_instance_client import ModelInstanceClient
+
+    instances = ModelInstanceClient(Mock())
+    instances._watch_started = True
+    for i in (7, 8):
+        instances._cache[i] = _running_replica(i, 40000 + i)
+    app, manager, dispatched = _build_replica_proxy(tmp_path, instances)
+    manager._model_instance_by_instance_id = {
+        key: row.model_copy() for key, row in instances._cache.items()
+    }
+    return app, manager, instances, dispatched
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_during_watch_reconnect(tmp_path):
+    from datetime import datetime, timezone
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.server.bus import EventType
+
+    def created(i, port):
+        row = _running_replica(i, port)
+        row.created_at = row.updated_at = datetime.now(timezone.utc)
+        event = {"type": EventType.CREATED.value, "data": row.model_dump(mode="json")}
+        return (json.dumps(event) + "\n").encode()
+
+    peer_ready, release, restored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def replay():
+        yield created(8, 40008)
+        peer_ready.set()
+        await release.wait()
+        yield created(7, 41007)
+        restored.set()
+        await asyncio.Event().wait()
+
+    # EOF on the first watch forces the Worker to reconnect and replay its snapshot.
+    responses = iter(
+        [Response(200, content=created(7, 40007)), Response(200, content=replay())]
+    )
+    async with AsyncClient(
+        transport=MockTransport(lambda request: next(responses)),
+        base_url="http://server",
+    ) as http:
+        instances = ModelInstanceClient(
+            SimpleNamespace(get_async_httpx_client=lambda: http)
+        )
+        app, manager, dispatched = _build_replica_proxy(tmp_path, instances)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://worker"
+        ) as client:
+
+            async def dispatch(i):
+                return await client.post(
+                    "/v1/chat/completions",
+                    headers={router_header_key: f"model-1-{i}.static"},
+                    json={},
+                )
+
+            task = asyncio.create_task(manager.watch_model_instances_event())
+            try:
+                await asyncio.wait_for(peer_ready.wait(), timeout=15)
+                # The watch is connected. Only the local record still identifies 7.
+                assert instances.get_cached(7) is None
+                assert (await dispatch(7)).status_code == 503
+                assert not dispatched
+                assert (await dispatch(8)).status_code == 200
+                assert dispatched == ["40008"]
+
+                release.set()
+                await asyncio.wait_for(restored.wait(), timeout=5)
+                assert (await dispatch(7)).status_code == 200
+                assert dispatched == ["40008", "41007"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "withdrawal",
+    [
+        "deleted",
+        "replaying",
+        "draining",
+        "error",
+        "unreachable",
+        "scheduled",
+        "initializing",
+        "downloading",
+        "starting",
+    ],
+)
+async def test_worker_proxy_withdrawn_replica_before_dispatch(
+    replica_proxy, withdrawal, stream
+):
+    from datetime import datetime, timezone
+
+    from gpustack.schemas.models import ModelInstanceStateEnum
+    from gpustack.server.bus import Event, EventType
+
+    app, manager, instances, dispatched = replica_proxy
+    # The gateway still lists both clusters when the watch withdraws one.
+    if withdrawal == "deleted":
+        event = Event(EventType.DELETED, {"id": 7})
+        await instances._update_cache_from_event(event)
+        manager._dispatch_model_instance_event(event)
+    elif withdrawal == "replaying":
+        # The peer has replayed, but the selected row has not arrived yet.
+        instances._cache.pop(7)
+    elif withdrawal == "draining":
+        instances._cache[7].draining_since = datetime.now(timezone.utc)
+    elif withdrawal in ("error", "unreachable"):
+        instances._cache[7].state = ModelInstanceStateEnum(withdrawal)
+    else:
+        instances._cache[7].state = ModelInstanceStateEnum(withdrawal)
+        instances._cache[7].restart_count = 1
+        if withdrawal == "scheduled":
+            # Teardown forgets the old launch before its replacement starts.
+            manager._model_instance_by_instance_id.pop(7)
+
+    payload = {"model": "test", "stream": stream}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+
+        async def dispatch(destination):
+            return await client.post(
+                "/v1/chat/completions",
+                headers={router_header_key: destination},
+                json=payload,
+            )
+
+        unavailable = await dispatch("model-1-7.static")
+        assert unavailable.status_code == 503, unavailable.text
+        assert unavailable.json()["reason"] == "ServiceUnavailable"
+        assert not dispatched
+        assert (await dispatch("model-1-8.static")).json() == payload
+        assert dispatched == ["40008"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "destination, watched",
+    [
+        ("model-2-7.static", None),
+        ("model-1-7-dp0.static", None),
+        ("model-1-7-w1.static", None),
+        ("model-1-99.static", None),
+        ("model-1-7.static", {"worker_id": 2}),
+        ("model-1-7.static", {"model_id": 2}),
+        ("model-1-7.static", {"ports": []}),
+        ("model-1-7.static", {"state": "unreachable", "worker_id": 2}),
+        ("model-1-7.static", {"state": "unreachable", "ports": []}),
+        ("model-1-7.static", {"state": "starting"}),
+        ("model-1-7.static", {"state": "scheduled", "restart_count": None}),
+        ("model-1-7.static", {"state": "starting", "restart_count": 1, "worker_id": 2}),
+        ("model-1-7.static", {"state": "pending", "restart_count": 1}),
+    ],
+)
+async def test_worker_proxy_rejects_invalid_target_after_withdrawal(
+    replica_proxy, destination, watched
+):
+    from gpustack.schemas.models import ModelInstanceStateEnum
+
+    app, _, instances, dispatched = replica_proxy
+    if watched is None:
+        instances._cache.pop(7)
+    else:
+        # A stale local assignment cannot override a conflicting watch row.
+        instances._cache[7] = instances._cache[7].model_copy(
+            update={"state": ModelInstanceStateEnum.ERROR, **watched}
+        )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: destination}, json={}
+        )
+    assert response.status_code == 404
+    assert not dispatched

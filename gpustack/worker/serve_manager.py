@@ -35,7 +35,11 @@ from gpustack_runtime.deployer import (
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack import envs
-from gpustack.api.exceptions import HTTPException, NotFoundException
+from gpustack.api.exceptions import (
+    HTTPException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.config.config import Config
 from gpustack.config import registration
 from gpustack.logging import (
@@ -116,6 +120,7 @@ from gpustack.schemas.models import (
     ModelPublic,
     ModelUpdate,
     ModelInstance,
+    ModelInstanceBase,
     ModelInstanceUpdate,
     ModelInstanceStopReport,
     ModelInstanceWorkload,
@@ -6312,7 +6317,26 @@ class ServeManager(ContainerLogPersister):
             or (local is not None and get_model_instance_workloads(local) is not None)
         ):
             instance = self._clientset.model_instances.get_cached(model_instance_id)
-        if instance is None:
+        if (
+            instance is None
+            or instance.draining_since is not None
+            or instance.state != ModelInstanceStateEnum.RUNNING
+        ):
+            # The gateway may still select a withdrawn replica. After watch
+            # deletion, use the local row only to identify it for re-selection,
+            # never to forward traffic to its old port.
+            replica = instance if instance is not None else local
+            if (
+                replica is not None
+                and model_id is not None
+                and replica.model_id == model_id
+                and replica.id == model_instance_id
+                and replica.worker_id == self._worker_id
+                and dp_rank is None
+                and worker_id is None
+                and _can_reselect_unavailable_replica(replica)
+            ):
+                raise ServiceUnavailableException(message="Model instance unavailable")
             return None
         if get_model_instance_workloads(instance) is None and not instance.ports:
             return None
@@ -6353,6 +6377,26 @@ class ServeManager(ContainerLogPersister):
                 if observed != endpoint:
                     return None
         return replace(endpoint, instance_name=instance.name)
+
+
+def _can_reselect_unavailable_replica(replica: ModelInstanceBase) -> bool:
+    """Only a single-entry replica can be identified without a live endpoint."""
+    if not replica.ports or get_model_instance_workloads(replica) is not None:
+        return False
+    if replica.state in (
+        ModelInstanceStateEnum.RUNNING,
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ):
+        return True
+    # Auto-restart advances the generation before the gateway necessarily
+    # drops the cluster. A first launch has no prior generation to withdraw.
+    return (replica.restart_count or 0) > 0 and replica.state in (
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.INITIALIZING,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.STARTING,
+    )
 
 
 def _motor_process_ready(instance: ModelInstance, *, timeout: int) -> bool:

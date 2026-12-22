@@ -11,7 +11,11 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
-from gpustack.api.exceptions import BadRequestException, NotFoundException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.routes.worker.logs import (
     combined_log_generator,
     get_all_log_files,
@@ -4073,6 +4077,65 @@ def test_a_role_less_instance_is_still_probed():
         manager.sync_model_instances_inference_health()
 
     assert probed == ["plain"]
+
+
+def test_failed_inference_probe_keeps_replica_retryable_until_restart_is_ready():
+    manager, clients = _build_serve_manager()
+    model = new_model(
+        1, "plain", huggingface_repo_id="org/model", backend=BackendEnum.VLLM
+    )
+    model.restart_on_error = True
+    model.env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED": "true",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD": "1",
+    }
+    clients.models.get.return_value = model
+    mi = _member(7, None)
+    mi.source, mi.local_path = SourceEnum.LOCAL_PATH, "/model"
+    mi.port, mi.ports = 40007, [40007]
+    manager._model_cache_by_instance[mi.id] = model
+    manager._model_instance_by_instance_id[mi.id] = mi
+    instances = clients.model_instances
+    instances.get.return_value = mi
+    instances.get_cached.return_value = mi
+
+    def lookup():
+        return manager.get_instance_endpoint_by_model_instance_id(
+            mi.id, model_id=mi.model_id
+        )
+
+    def apply_report(state):
+        instances.update.assert_called_once()
+        report = instances.update.call_args.kwargs["model_update"]
+        assert report.state == state
+        instances.update.reset_mock()
+        row = mi.model_copy(update=report.model_dump())
+        instances.get.return_value = row
+        instances.get_cached.return_value = row
+        return row
+
+    assert lookup().port == 40007
+    with patch("gpustack.worker.serve_manager.is_inference_ready", return_value=False):
+        manager.sync_model_instances_inference_health()
+    failed = apply_report(ModelInstanceStateEnum.ERROR)
+    manager._dispatch_model_instance_event(Event(EventType.UPDATED, failed))
+    with pytest.raises(ServiceUnavailableException):
+        lookup()
+
+    manager._restart_error_model_instance(manager._error_model_instances[mi.id])
+    scheduled = apply_report(ModelInstanceStateEnum.SCHEDULED)
+    assert scheduled.restart_count == 1
+    with pytest.raises(ServiceUnavailableException):
+        lookup()
+
+    instances.get_cached.return_value = scheduled.model_copy(
+        update={
+            "state": ModelInstanceStateEnum.RUNNING,
+            "port": 41007,
+            "ports": [41007],
+        }
+    )
+    assert lookup().port == 41007
 
 
 @pytest.mark.parametrize(
