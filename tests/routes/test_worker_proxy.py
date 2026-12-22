@@ -2664,3 +2664,150 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         }
     else:
         assert response.json()["code"] == 404
+
+
+@pytest.fixture
+def replica_proxy(tmp_path):
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.schemas.models import ModelInstanceStateEnum, SourceEnum
+    from gpustack.worker.serve_manager import ServeManager
+    from tests.utils.model import new_model_instance
+
+    instances = ModelInstanceClient(Mock())
+    instances._watch_started = True
+    for i in (7, 8):
+        replica = new_model_instance(
+            i, f"replica-{i}", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+        )
+        replica.source, replica.local_path = SourceEnum.LOCAL_PATH, "/model"
+        replica.port = 40000 + i
+        replica.ports = [replica.port]
+        instances._cache[i] = replica
+    manager = ServeManager(
+        lambda: 1,
+        lambda: SimpleNamespace(model_instances=instances),
+        SimpleNamespace(log_dir=str(tmp_path)),
+    )
+    manager._model_instance_by_instance_id = {
+        key: row.model_copy() for key, row in instances._cache.items()
+    }
+
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = (
+        manager.get_instance_endpoint_by_model_instance_id
+    )
+    dispatched = []
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        dispatched.append(request.state.x_target_port)
+        return await request.json()
+
+    return app, manager, instances, dispatched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "withdrawal",
+    [
+        "deleted",
+        "replaying",
+        "draining",
+        "error",
+        "unreachable",
+        "scheduled",
+        "initializing",
+        "downloading",
+        "starting",
+    ],
+)
+async def test_worker_proxy_withdrawn_replica_before_dispatch(
+    replica_proxy, withdrawal, stream
+):
+    from datetime import datetime, timezone
+
+    from gpustack.schemas.models import ModelInstanceStateEnum
+    from gpustack.server.bus import Event, EventType
+
+    app, manager, instances, dispatched = replica_proxy
+    # The gateway still lists both clusters when the watch withdraws one.
+    if withdrawal == "deleted":
+        event = Event(EventType.DELETED, {"id": 7})
+        await instances._update_cache_from_event(event)
+        manager._dispatch_model_instance_event(event)
+    elif withdrawal == "replaying":
+        # The peer has replayed, but the selected row has not arrived yet.
+        instances._cache.pop(7)
+    elif withdrawal == "draining":
+        instances._cache[7].draining_since = datetime.now(timezone.utc)
+    elif withdrawal in ("error", "unreachable"):
+        instances._cache[7].state = ModelInstanceStateEnum(withdrawal)
+    else:
+        instances._cache[7].state = ModelInstanceStateEnum(withdrawal)
+        instances._cache[7].restart_count = 1
+        if withdrawal == "scheduled":
+            # Teardown forgets the old launch before its replacement starts.
+            manager._model_instance_by_instance_id.pop(7)
+
+    payload = {"model": "test", "stream": stream}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+
+        async def dispatch(destination):
+            return await client.post(
+                "/v1/chat/completions",
+                headers={router_header_key: destination},
+                json=payload,
+            )
+
+        unavailable = await dispatch("model-1-7.static")
+        assert unavailable.status_code == 503, unavailable.text
+        assert unavailable.json()["reason"] == "ServiceUnavailable"
+        assert not dispatched
+        assert (await dispatch("model-1-8.static")).json() == payload
+        assert dispatched == ["40008"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "destination, watched",
+    [
+        ("model-2-7.static", None),
+        ("model-1-7-dp0.static", None),
+        ("model-1-7-w1.static", None),
+        ("model-1-99.static", None),
+        ("model-1-7.static", {"worker_id": 2}),
+        ("model-1-7.static", {"model_id": 2}),
+        ("model-1-7.static", {"ports": []}),
+        ("model-1-7.static", {"state": "unreachable", "worker_id": 2}),
+        ("model-1-7.static", {"state": "unreachable", "ports": []}),
+        ("model-1-7.static", {"state": "starting"}),
+        ("model-1-7.static", {"state": "scheduled", "restart_count": None}),
+        ("model-1-7.static", {"state": "starting", "restart_count": 1, "worker_id": 2}),
+        ("model-1-7.static", {"state": "pending", "restart_count": 1}),
+    ],
+)
+async def test_worker_proxy_rejects_invalid_target_after_withdrawal(
+    replica_proxy, destination, watched
+):
+    from gpustack.schemas.models import ModelInstanceStateEnum
+
+    app, _, instances, dispatched = replica_proxy
+    if watched is None:
+        instances._cache.pop(7)
+    else:
+        # A stale local assignment cannot override a conflicting watch row.
+        instances._cache[7] = instances._cache[7].model_copy(
+            update={"state": ModelInstanceStateEnum.ERROR, **watched}
+        )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: destination}, json={}
+        )
+    assert response.status_code == 404
+    assert not dispatched
