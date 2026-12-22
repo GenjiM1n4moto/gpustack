@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from aiohttp import ClientSession, web
 from fastapi import FastAPI, Request
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Response
 from starlette.middleware import Middleware
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -2666,32 +2666,26 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         assert response.json()["code"] == 404
 
 
-@pytest.fixture
-def replica_proxy(tmp_path):
-    from gpustack.client.model_instance_client import ModelInstanceClient
+def _running_replica(i, port):
     from gpustack.schemas.models import ModelInstanceStateEnum, SourceEnum
-    from gpustack.worker.serve_manager import ServeManager
     from tests.utils.model import new_model_instance
 
-    instances = ModelInstanceClient(Mock())
-    instances._watch_started = True
-    for i in (7, 8):
-        replica = new_model_instance(
-            i, f"replica-{i}", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
-        )
-        replica.source, replica.local_path = SourceEnum.LOCAL_PATH, "/model"
-        replica.port = 40000 + i
-        replica.ports = [replica.port]
-        instances._cache[i] = replica
+    replica = new_model_instance(
+        i, f"replica-{i}", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+    )
+    replica.source, replica.local_path = SourceEnum.LOCAL_PATH, "/model"
+    replica.port, replica.ports = port, [port]
+    return replica
+
+
+def _build_replica_proxy(tmp_path, instances):
+    from gpustack.worker.serve_manager import ServeManager
+
     manager = ServeManager(
         lambda: 1,
         lambda: SimpleNamespace(model_instances=instances),
         SimpleNamespace(log_dir=str(tmp_path)),
     )
-    manager._model_instance_by_instance_id = {
-        key: row.model_copy() for key, row in instances._cache.items()
-    }
-
     app = FastAPI()
     app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = (
@@ -2704,7 +2698,87 @@ def replica_proxy(tmp_path):
         dispatched.append(request.state.x_target_port)
         return await request.json()
 
+    return app, manager, dispatched
+
+
+@pytest.fixture
+def replica_proxy(tmp_path):
+    from gpustack.client.model_instance_client import ModelInstanceClient
+
+    instances = ModelInstanceClient(Mock())
+    instances._watch_started = True
+    for i in (7, 8):
+        instances._cache[i] = _running_replica(i, 40000 + i)
+    app, manager, dispatched = _build_replica_proxy(tmp_path, instances)
+    manager._model_instance_by_instance_id = {
+        key: row.model_copy() for key, row in instances._cache.items()
+    }
     return app, manager, instances, dispatched
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_during_watch_reconnect(tmp_path):
+    from datetime import datetime, timezone
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.server.bus import EventType
+
+    def created(i, port):
+        row = _running_replica(i, port)
+        row.created_at = row.updated_at = datetime.now(timezone.utc)
+        event = {"type": EventType.CREATED.value, "data": row.model_dump(mode="json")}
+        return (json.dumps(event) + "\n").encode()
+
+    peer_ready, release, restored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def replay():
+        yield created(8, 40008)
+        peer_ready.set()
+        await release.wait()
+        yield created(7, 41007)
+        restored.set()
+        await asyncio.Event().wait()
+
+    # EOF on the first watch forces the Worker to reconnect and replay its snapshot.
+    responses = iter(
+        [Response(200, content=created(7, 40007)), Response(200, content=replay())]
+    )
+    async with AsyncClient(
+        transport=MockTransport(lambda request: next(responses)),
+        base_url="http://server",
+    ) as http:
+        instances = ModelInstanceClient(
+            SimpleNamespace(get_async_httpx_client=lambda: http)
+        )
+        app, manager, dispatched = _build_replica_proxy(tmp_path, instances)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://worker"
+        ) as client:
+
+            async def dispatch(i):
+                return await client.post(
+                    "/v1/chat/completions",
+                    headers={router_header_key: f"model-1-{i}.static"},
+                    json={},
+                )
+
+            task = asyncio.create_task(manager.watch_model_instances_event())
+            try:
+                await asyncio.wait_for(peer_ready.wait(), timeout=15)
+                # The watch is connected. Only the local record still identifies 7.
+                assert instances.get_cached(7) is None
+                assert (await dispatch(7)).status_code == 503
+                assert not dispatched
+                assert (await dispatch(8)).status_code == 200
+                assert dispatched == ["40008"]
+
+                release.set()
+                await asyncio.wait_for(restored.wait(), timeout=5)
+                assert (await dispatch(7)).status_code == 200
+                assert dispatched == ["40008", "41007"]
+            finally:
+                task.cancel()
+                await task
 
 
 @pytest.mark.asyncio
